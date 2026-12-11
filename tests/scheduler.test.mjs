@@ -37,6 +37,7 @@ function setup(t) {
     cancel: (key) => call("cancel_wakeup", { key }),
     command: (args = "") => commands.get("wakeups").handler(args, ctx),
     busy: () => { idle = false; },
+    idle: () => { idle = true; },
     settle: () => { idle = true; return emit("agent_settled"); },
   };
 }
@@ -52,7 +53,7 @@ test("runs a scheduled slash command once, with expansion enabled", async (t) =>
   assert.deepEqual(s.sent, []);
   s.tick(1);
   s.tick(MINUTE);
-  assert.deepEqual(s.sent, [["/skill:review changes", { expandPromptTemplates: true }]]);
+  assert.deepEqual(s.sent, [["/skill:review changes", { expandPromptTemplates: true, deliverAs: "followUp" }]]);
   assert.deepEqual(s.statuses.at(-1), ["wakeup", undefined]);
 });
 
@@ -66,7 +67,30 @@ test("waits for Pi to settle and replaces a pending wakeup by key", async (t) =>
   s.tick(MINUTE);
   assert.deepEqual(s.sent, []);
   await s.settle();
-  assert.deepEqual(s.sent, [["new prompt", { expandPromptTemplates: true }]]);
+  assert.deepEqual(s.sent, [["new prompt", { expandPromptTemplates: true, deliverAs: "followUp" }]]);
+});
+
+test("drains the next wakeup when the first command starts no run", async (t) => {
+  const s = setup(t);
+  s.busy();
+  await s.schedule("/wakeups");
+  await s.schedule("remind me");
+  s.tick(MINUTE);
+  await s.settle();
+  assert.deepEqual(s.sent.map(([prompt]) => prompt), ["/wakeups"]);
+  s.tick(250);
+  assert.deepEqual(s.sent.map(([prompt]) => prompt), ["/wakeups", "remind me"]);
+});
+
+test("resumes after Pi becomes idle without a settlement event", async (t) => {
+  const s = setup(t);
+  s.busy();
+  await s.schedule("remind me");
+  s.tick(MINUTE + 250);
+  assert.deepEqual(s.sent, []);
+  s.idle();
+  s.tick(250);
+  assert.deepEqual(s.sent.map(([prompt]) => prompt), ["remind me"]);
 });
 
 test("cancels a due wakeup and a future timer", async (t) => {
@@ -75,6 +99,9 @@ test("cancels a due wakeup and a future timer", async (t) => {
   await s.schedule("due prompt");
   await s.schedule("later prompt", { delaySeconds: 120 });
   s.tick(MINUTE);
+  await s.command();
+  assert.match(s.notices.at(-1), /due waiting for Pi: due prompt/);
+  assert.match(s.notices.at(-1), /later at .*: later prompt/);
   assert.deepEqual((await s.cancel("due")).details.cancelled, ["due"]);
   await s.command("cancel later");
   assert.equal(s.notices.at(-1), "Cancelled: later");
@@ -96,9 +123,28 @@ test("discards timers and queued wakeups on session shutdown", async (t) => {
   assert.deepEqual(s.sent, []);
 });
 
-test("rejects blank prompts and out-of-range delays", async (t) => {
+test("keeps unrelated reminders when a prompt would yield an empty key", async (t) => {
+  const s = setup(t);
+  await s.schedule("existing reminder");
+  assert.equal((await s.schedule("/")).details.key, "/");
+  s.tick(MINUTE);
+  assert.deepEqual(s.sent.map(([prompt]) => prompt), ["existing reminder", "/"]);
+});
+
+test("cancels the full key even when it contains spaces", async (t) => {
+  const s = setup(t);
+  await s.schedule("keep this", { key: "check" });
+  await s.schedule("cancel this", { key: "check build" });
+  await s.command("cancel check build");
+  assert.equal(s.notices.at(-1), "Cancelled: check build");
+  s.tick(MINUTE);
+  assert.deepEqual(s.sent.map(([prompt]) => prompt), ["keep this"]);
+});
+
+test("rejects blank prompts and out-of-range delays before rounding", async (t) => {
   const s = setup(t);
   await assert.rejects(s.schedule("  "), /prompt is empty/);
-  await assert.rejects(s.schedule("prompt", { delaySeconds: 59 }), /60 and 86400/);
-  await assert.rejects(s.schedule("prompt", { delaySeconds: 86_401 }), /60 and 86400/);
+  for (const delaySeconds of [59, 59.5, 86_400.4, 86_401]) {
+    await assert.rejects(s.schedule("prompt", { delaySeconds }), /60 and 86400/);
+  }
 });

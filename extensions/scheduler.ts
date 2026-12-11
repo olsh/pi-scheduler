@@ -12,6 +12,7 @@ interface Wakeup {
 
 const MIN_DELAY_SECONDS = 60;
 const MAX_DELAY_SECONDS = 24 * 60 * 60;
+const IDLE_RECHECK_MS = 250;
 
 function hhmm(ms: number): string {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -21,6 +22,7 @@ export default function scheduler(pi: ExtensionAPI) {
   const wakeups = new Map<string, Wakeup>();
   const due: Wakeup[] = [];
   let ctxRef: ExtensionContext | undefined;
+  let dueTimer: ReturnType<typeof setTimeout> | undefined;
 
   function refreshStatus() {
     if (!ctxRef?.hasUI) return;
@@ -28,19 +30,30 @@ export default function scheduler(pi: ExtensionAPI) {
     ctxRef.ui.setStatus("wakeup", next ? `⏰ ${next.key} ${hhmm(next.dueAt)}` : undefined);
   }
 
-  function dispatch(wakeup: Wakeup) {
-    // expandPromptTemplates runs /skill:name and extension commands as if typed.
-    pi.sendUserMessage(wakeup.prompt, { expandPromptTemplates: true });
+  function clearDueTimer() {
+    clearTimeout(dueTimer);
+    dueTimer = undefined;
+  }
+
+  function drainDue() {
+    clearDueTimer();
+    if (!ctxRef) return;
+    const next = ctxRef.isIdle() ? due.shift() : undefined;
+    if (next) {
+      // Expand commands; use follow-up delivery if another run starts during prompt preflight.
+      pi.sendUserMessage(next.prompt, { expandPromptTemplates: true, deliverAs: "followUp" });
+    }
+    // Commands that start no turn and manual compaction can finish without agent_settled.
+    if (due.length) dueTimer = setTimeout(drainDue, IDLE_RECHECK_MS);
   }
 
   function fire(key: string) {
     const wakeup = wakeups.get(key);
     if (!wakeup) return;
     wakeups.delete(key);
+    due.push(wakeup);
     refreshStatus();
-    if (ctxRef?.isIdle()) dispatch(wakeup);
-    // A turn is running: wait until Pi settles so the prompt still expands as a command.
-    else due.push(wakeup);
+    if (dueTimer === undefined) drainDue();
   }
 
   function cancel(key?: string): string[] {
@@ -59,8 +72,13 @@ export default function scheduler(pi: ExtensionAPI) {
         due.splice(i, 1);
       }
     }
+    if (!due.length) clearDueTimer();
     refreshStatus();
     return cancelled;
+  }
+
+  function cancellationText(cancelled: string[]) {
+    return cancelled.length ? `Cancelled: ${cancelled.join(", ")}` : "No pending wakeup matched.";
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -69,8 +87,7 @@ export default function scheduler(pi: ExtensionAPI) {
 
   pi.on("agent_settled", async (_event, ctx) => {
     ctxRef = ctx;
-    const next = due.shift();
-    if (next) dispatch(next);
+    drainDue();
   });
 
   pi.on("session_shutdown", async () => {
@@ -95,13 +112,15 @@ export default function scheduler(pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       ctxRef = ctx;
-      const delay = Math.round(params.delaySeconds);
-      if (!(delay >= MIN_DELAY_SECONDS && delay <= MAX_DELAY_SECONDS)) {
+      const { delaySeconds } = params;
+      if (!(delaySeconds >= MIN_DELAY_SECONDS && delaySeconds <= MAX_DELAY_SECONDS)) {
         throw new Error(`delaySeconds must be between ${MIN_DELAY_SECONDS} and ${MAX_DELAY_SECONDS}`);
       }
+      const delay = Math.round(delaySeconds);
       const prompt = params.prompt.trim();
       if (!prompt) throw new Error("prompt is empty");
-      const key = params.key?.trim() || prompt.split(/\s+/)[0].replace(/^\/(skill:)?/, "");
+      const firstWord = prompt.split(/\s+/)[0];
+      const key = params.key?.trim() || firstWord.replace(/^\/(skill:)?/, "") || firstWord;
       cancel(key);
       const wakeup: Wakeup = { key, prompt, reason: params.reason ?? "", dueAt: Date.now() + delay * 1000 };
       wakeup.timer = setTimeout(() => fire(key), delay * 1000);
@@ -122,8 +141,7 @@ export default function scheduler(pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       ctxRef = ctx;
       const cancelled = cancel(params.key?.trim() || undefined);
-      const text = cancelled.length ? `Cancelled: ${cancelled.join(", ")}` : "No pending wakeup matched.";
-      return { content: [{ type: "text", text }], details: { cancelled } };
+      return { content: [{ type: "text", text: cancellationText(cancelled) }], details: { cancelled } };
     },
   });
 
@@ -131,17 +149,17 @@ export default function scheduler(pi: ExtensionAPI) {
     description: "List pending wakeups, or cancel them: /wakeups cancel [key]",
     handler: async (args, ctx) => {
       ctxRef = ctx;
-      const [action, key] = args.trim().split(/\s+/);
-      if (action === "cancel") {
-        const cancelled = cancel(key || undefined);
-        ctx.ui.notify(cancelled.length ? `Cancelled: ${cancelled.join(", ")}` : "No pending wakeup matched.", "info");
+      const match = /^cancel(?:\s+([\s\S]+))?$/.exec(args.trim());
+      if (match) {
+        ctx.ui.notify(cancellationText(cancel(match[1])), "info");
         return;
       }
-      const list = [...wakeups.values()].sort((a, b) => a.dueAt - b.dueAt);
-      ctx.ui.notify(
-        list.length ? list.map((w) => `${w.key} at ${hhmm(w.dueAt)}: ${w.prompt}${w.reason ? ` (${w.reason})` : ""}`).join("\n") : "No pending wakeups.",
-        "info",
-      );
+      const describe = (w: Wakeup, when: string) => `${w.key} ${when}: ${w.prompt}${w.reason ? ` (${w.reason})` : ""}`;
+      const list = [
+        ...due.map((w) => describe(w, "waiting for Pi")),
+        ...[...wakeups.values()].sort((a, b) => a.dueAt - b.dueAt).map((w) => describe(w, `at ${hhmm(w.dueAt)}`)),
+      ];
+      ctx.ui.notify(list.length ? list.join("\n") : "No pending wakeups.", "info");
     },
   });
 }
